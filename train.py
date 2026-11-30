@@ -1,7 +1,7 @@
 """Train, evaluate and select a forecasting model for each climate indicator.
 
 Pipeline (see RESEARCH.md for the reasoning):
-  1. Fetch live data (Open-Meteo, Our World in Data, EPA/CSIRO).
+  1. Fetch live data (NASA POWER for 94 Indian cities, Berkeley Earth, PSMSL, OWID, EPA/CSIRO).
   2. For every indicator, evaluate candidate models with rolling-origin backtesting:
      train on data up to year T, forecast T+1..T+10, compare to what actually happened,
      repeat for many T. Score = mean absolute error (MAE) across all folds/horizons.
@@ -13,6 +13,7 @@ Pipeline (see RESEARCH.md for the reasoning):
 Run:  python train.py
 """
 import json
+import sys
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +24,7 @@ import pandas as pd
 from sklearn.linear_model import LinearRegression, Ridge
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
-from data import INDICATORS, all_series, fetch_co2, fetch_sea, fetch_weather
+from data import INDICATORS, all_series, fetch_all
 
 warnings.filterwarnings("ignore")
 
@@ -32,7 +33,12 @@ FORECAST_TO = 2050
 TEST_HORIZON = 10      # years ahead evaluated in each backtest fold
 N_FOLDS = 15           # number of rolling origins
 MIN_TRAIN = 20         # minimum years of training data per fold
-TRAIN_FROM = 1960      # common start year so models see comparable history
+TRAIN_FROM = 1960      # earliest year used (weather data itself starts in 1981)
+# Physical limits: counts and amounts can't go negative, soil wetness is a 0–1 fraction,
+# heatwave days can't exceed a year.
+BOUNDS = {"heat": (0, 365), "nights": (0, 365), "heavy": (0, 365), "rain": (0, np.inf),
+          "monsoon": (0, np.inf), "soil": (0, 1), "soilroot": (0, 1), "humid": (0, 100), "cloud": (0, 100),
+          "aod": (0, np.inf), "co2": (0, np.inf)}
 
 
 # ======================================================================
@@ -128,7 +134,7 @@ class CumulativeCO2:
     name = "Cumulative-CO₂ regression (TCRE)"
 
     def __init__(self, co2):
-        self.co2 = co2.set_index("Year")["CO2_Emissions"] / 1000  # Gt
+        self.co2 = co2.set_index("Year")["World"].dropna() / 1000  # global, Gt
 
     def _cum(self, upto_year, years):
         known = self.co2[self.co2.index <= upto_year]
@@ -156,7 +162,7 @@ class CumulativeCO2:
 def candidates(key, co2):
     models = [Naive(), Climatology(), PolyTrend(1), PolyTrend(1, window=30),
               PolyTrend(2), HoltDamped(), RidgeAR()]
-    if key == "temp":
+    if key in ("temp", "tlong", "tmax", "tmin", "nights"):
         models.append(CumulativeCO2(co2))
     return models
 
@@ -224,8 +230,9 @@ def train_indicator(key, df, co2):
     half = 1.96 * a * np.sqrt(fut_years - last)
     fitted = final.predict(years) if isinstance(final, (PolyTrend, CumulativeCO2)) else np.full(len(years), np.nan)
 
-    forecast = pd.DataFrame({"indicator": key, "Year": fut_years, "Prediction": pred,
-                             "Lower": pred - half, "Upper": pred + half})
+    lo, hi = BOUNDS.get(key, (-np.inf, np.inf))  # keep forecasts physically possible
+    forecast = pd.DataFrame({"indicator": key, "Year": fut_years, "Prediction": np.clip(pred, lo, hi),
+                             "Lower": np.clip(pred - half, lo, hi), "Upper": np.clip(pred + half, lo, hi)})
     fit_df = pd.DataFrame({"indicator": key, "Year": years.astype(int), "Fitted": fitted})
     joblib.dump(final, OUT / f"{key}.joblib")
 
@@ -247,10 +254,13 @@ def _clone(proto, co2):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):  # Windows consoles default to cp1252, which can't print "CO₂"
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     OUT.mkdir(exist_ok=True)
     print("Fetching data ...")
-    weather, co2, sea = fetch_weather(), fetch_co2(), fetch_sea()
-    series = all_series(weather, co2, sea)
+    d = fetch_all()
+    co2 = d["co2"]
+    series = all_series(d)
 
     forecasts, fits, reports = [], [], {}
     for key, df in series.items():
